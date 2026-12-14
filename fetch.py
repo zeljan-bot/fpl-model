@@ -49,7 +49,7 @@ gws = [g for g in [cur and cur['id'], nxt and nxt['id']] if g]
 for name, eid in cfg['entries'].items():
     if not eid: continue
     out = {'summary': get(BASE + f'entry/{eid}/'), 'history': get(BASE + f'entry/{eid}/history/'), 'picks': {}}
-    for g in range(max(1, (gws[0] if gws else 1) - 2), (gws[-1] if gws else 1) + 1):
+    for g in range(1, (gws[-1] if gws else 1) + 1):   # v0.6: sva kola (prije samo zadnja 3) – treba za provjeru kapetana/klupe kroz sezonu
         p = get(BASE + f'entry/{eid}/event/{g}/picks/')
         if p: out['picks'][str(g)] = p
     out['transfers'] = get(BASE + f'entry/{eid}/transfers/')
