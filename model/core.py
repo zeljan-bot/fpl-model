@@ -1,11 +1,15 @@
-"""FPL model v0.5 – jezgra. Podaci: data/bootstrap/*.json (sluzbeni FPL), data/fixtures.json, data/odds/*.json"""
+"""FPL model v0.6 – jezgra. Podaci: data/bootstrap/*.json (sluzbeni FPL), data/fixtures.json, data/odds/*.json"""
 import json, os, random, statistics as st, math, datetime as dt, glob
 from array import array
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 D = os.path.join(ROOT, 'data')
 # 2026-11-30: backtest GW3-11 (walk-forward, N=2000, bez kladionica; GW12 iskljucen jer bonusi nisu potvrdjeni): SUBP 0.5 -> 0.3 (LL svih igraca -1.601 -> -1.407, bias svih +0.17 -> -0.04),
 # SCALE/HOME/AWAY/K/KP/GKB nepromijenjeni (unutar sumova); v0.5 dodaje MINS (empirijski minute), ASTFIX+ASTR (asist ~0.094 po starteru), GCFIX, SIGMA (zajednicki sum lambde, uskladjen s pokrivenoscu ansambla XI)
-PAR_DEFAULT = dict(SCALE=0.87, HOME=1.05, AWAY=0.95, K=4, KP=450, GKB=True, SUBP=0.3, MINS=1, ASTFIX=1, GCFIX=1, SIGMA=0.5, ASTR=0.85)
+PAR_DEFAULT = dict(SCALE=0.87, HOME=1.05, AWAY=0.95, K=4, KP=450, GKB=True, SUBP=0.3, MINS=1, ASTFIX=1, GCFIX=1, SIGMA=0.5, ASTR=0.85,
+               SIGO=0.1, POSCAL=1, GKSUB=0.03, BONK=0.75)
+# v0.6 (2026-12-14, walk-forward GW7-14 dijagnostika po komponentama): SIGO = SIGMA samo za utakmice s lambdom iz kladionica (tecaj vec nosi informaciju; SIGMA 0.5 napuhavao P(CS) 0.25->0.30 i disperziju golova 0.9->1.4);
+# POSCAL = xg90/xa90 po poziciji skaliran omjerom goals/xG i assists/xA iz kumulativa snimke (DEF golovi ~0.7 xG, FWD asist ~2.8 xA; shrinkage 20); GKSUB = P(ulaska s klupe) za GK umjesto SUBP;
+# BONK = vjerojatnost da se bonus uopce dodijeli (FPL dijeli tocno 6 bon-bodova po utakmici, model je davao ~8.9 -> BONK ~ 0.75 (walk-forward GW7-14, LOGO 0.74-0.76))
 
 def load_bootstrap(path=None):
     return json.load(open(path or os.path.join(D, 'bootstrap', 'latest.json')))
@@ -195,10 +199,11 @@ class SimList(list):
     mins = None; matches = None
 
 def run(d, games, fixtures, N=3000, HOME=1.11, AWAY=0.89, K=4, KP=450, SCALE=1.0, GKB=False, SUBP=0.3, LAM=None, seed=None,
-        MINS=0, ASTFIX=0, GCFIX=0, SIGMA=0.0, ASTR=0.9, MM=None):
+        MINS=0, ASTFIX=0, GCFIX=0, SIGMA=0.0, ASTR=0.9, MM=None, SIGO=None, POSCAL=0, GKSUB=None, BONK=1.0):
     """fixtures: lista (h_short, a_short, ...). Vraca PL, lam, sims, avg.
     MINS: empirijski model minuta (treba MM = minutes_model(g)); ASTFIX: asistent se ponovno vuce (ne gubi se kad je == strijelac), vjerojatnost ASTR;
-    GCFIX: primljeni golovi samo dok je igrac na terenu (minute golova); SIGMA: sd zajednickog lognormalnog sumu na lambdu momcadi po simulaciji."""
+    GCFIX: primljeni golovi samo dok je igrac na terenu (minute golova); SIGMA: sd zajednickog lognormalnog sumu na lambdu momcadi po simulaciji (SIGO: isto, ali za momcadi cija je lambda iz kladionica; None = SIGMA).
+    POSCAL: xg90/xa90 igraca mnozi se s kalibracijom po poziciji (goals/xG, assists/xA iz kumulativa snimke d); GKSUB: P(ulaska s klupe) za GK (None = SUBP); BONK: faktor (0-1) koji tanji bonus bodove (1 = v0.5)."""
     if seed is not None: random.seed(seed)
     T, TID = teams(d)
     E = d['elements']
@@ -212,14 +217,21 @@ def run(d, games, fixtures, N=3000, HOME=1.11, AWAY=0.89, K=4, KP=450, SCALE=1.0
     dfc = {t: w * v + (1 - w) * avg for t, v in dfc.items()}
     cnt = {}
     for h, a, *_ in fixtures: cnt[h] = cnt.get(h, 0) + 1; cnt[a] = cnt.get(a, 0) + 1
-    lam, matches = {}, []
+    lam, matches, sg = {}, [], {}
     for h, a, *_ in fixtures:
         lh = att[TID[h]] * dfc[TID[a]] / avg * HOME * SCALE; la = att[TID[a]] * dfc[TID[h]] / avg * AWAY * SCALE
         if LAM:
             v = LAM.get((h, a)) or (LAM.get(h) if cnt[h] == 1 and cnt[a] == 1 else None)
-            if v: lh, la = v[0], v[1]
+            if v: lh, la = v[0], v[1]; sg[TID[h]] = sg[TID[a]] = SIGMA if SIGO is None else SIGO
         matches.append((TID[h], TID[a], lh, la))
         lam.setdefault(TID[h], (lh, la, TID[a])); lam.setdefault(TID[a], (la, lh, TID[h]))
+    for t in T: sg.setdefault(t, SIGMA)
+    pcal = {pos: (1.0, 1.0) for pos in (1, 2, 3, 4)}
+    if POSCAL:
+        for pos in (2, 3, 4):
+            pl = [e for e in E if e['element_type'] == pos]
+            xg = sum(float(e['expected_goals']) for e in pl); xa = sum(float(e['expected_assists']) for e in pl)
+            pcal[pos] = ((sum(e['goals_scored'] for e in pl) + 20) / (xg + 20), (sum(e['assists'] for e in pl) + 20) / (xa + 20))
     posmean = {}
     for pos in (1, 2, 3, 4):
         pl = [e for e in E if e['element_type'] == pos and e['minutes'] > 90] or [e for e in E if e['element_type'] == pos]
@@ -241,13 +253,13 @@ def run(d, games, fixtures, N=3000, HOME=1.11, AWAY=0.89, K=4, KP=450, SCALE=1.0
             n60 = n_s - k_lt; k90 = sum(1 for x in sm if x >= 90)
             f90 = (k90 + 6 * MM['f_pos'][pos]) / (n60 + 6)
         else: p_start = p_raw
-        psub = SUBP
+        psub = GKSUB if (pos == 1 and GKSUB is not None) else SUBP
         if out: p_start = 0.0; p_raw = 0.0; psub = 0.0
         elif cop is not None: p_start *= cop / 100; p_raw *= cop / 100
         wp = m / (m + KP)
         PL[e['id']] = dict(p_start=p_start, p_raw=p_raw, p_sub=psub, mps=min(90, m / starts) if starts else 60, pos=pos, team=e['team'],
-            xg90=wp * float(e['expected_goals_per_90']) + (1 - wp) * posmean[pos][0],
-            xa90=wp * float(e['expected_assists_per_90']) + (1 - wp) * posmean[pos][1],
+            xg90=pcal[pos][0] * (wp * float(e['expected_goals_per_90']) + (1 - wp) * posmean[pos][0]),
+            xa90=pcal[pos][1] * (wp * float(e['expected_assists_per_90']) + (1 - wp) * posmean[pos][1]),
             dc90=float(e['defensive_contribution_per_90']), saves90=e['saves'] / max(m, 1) * 90,
             yc=e['yellow_cards'] / max(starts, 1), name=e['web_name'], q60=q60, f90=f90)
     pidx = {pid: i for i, pid in enumerate(PL)}; nP = len(PL)
@@ -262,10 +274,10 @@ def run(d, games, fixtures, N=3000, HOME=1.11, AWAY=0.89, K=4, KP=450, SCALE=1.0
     rnd = random.random; choices = random.choices; exp = math.exp
     sims = SimList(); mins_l = []
     for _ in range(N):
-        eps = {t: exp(SIGMA * random.gauss(0, 1) - SIGMA * SIGMA / 2) for t in lam} if SIGMA else None
+        eps = {t: exp(sg[t] * random.gauss(0, 1) - sg[t] * sg[t] / 2) for t in lam} if any(sg.values()) else None
         pts = dict.fromkeys(PL, 0); mn = bytearray(nP)
         for th, ta, lh, la in matches:
-            if SIGMA: lh *= eps[th]; la *= eps[ta]
+            if eps: lh *= eps[th]; la *= eps[ta]
             gh = poisson(lh); ga = poisson(la)
             gm = {th: [rnd() * 90 for _ in range(gh)], ta: [rnd() * 90 for _ in range(ga)]}      # minute postignutih golova
             for t, g, gc, lopp in ((th, gh, ga, la), (ta, ga, gh, lh)):
@@ -319,10 +331,13 @@ def run(d, games, fixtures, N=3000, HOME=1.11, AWAY=0.89, K=4, KP=450, SCALE=1.0
                     dcn = poisson(dc * m / 90)
                     if (pos == 2 and dcn >= 10) or (pos in (3, 4) and dcn >= 12): pt += 2
                     if rnd() < yc: pt -= 1
-                    if gl >= 2: pt += 3
-                    elif gl + a > 0: pt += choices([0, 1, 2, 3], [0.3, 0.2, 0.2, 0.3])[0]
-                    elif pos in (1, 2) and gc == 0 and rnd() < 0.15: pt += 1
-                    if GKB and pos == 1 and m >= 60: pt += choices([0, 1, 2, 3], [0.75, 0.1, 0.08, 0.07])[0]
+                    bn = 0
+                    if gl >= 2: bn += 3
+                    elif gl + a > 0: bn += choices([0, 1, 2, 3], [0.3, 0.2, 0.2, 0.3])[0]
+                    elif pos in (1, 2) and gc == 0 and rnd() < 0.15: bn += 1
+                    if GKB and pos == 1 and m >= 60: bn += choices([0, 1, 2, 3], [0.75, 0.1, 0.08, 0.07])[0]
+                    if bn and BONK < 1.0 and rnd() >= BONK: bn = 0
+                    pt += bn
                     pts[pid] += pt; i = pidx[pid]; mn[i] = min(255, mn[i] + max(1, int(m)))
         sims.append(pts); mins_l.append(_MV(mn, pidx))
     sims.mins = mins_l; sims.matches = matches
